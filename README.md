@@ -9,6 +9,111 @@ copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher. It never connects to the publisher's or Xbox's online
 services: the layer's offline network block is kept.
 
+## From crashing to playable on an RTX 3080 (10 GB)
+
+This fork was tuned on an RTX 3080 10 GB with a 20-thread Intel CPU at 1440p.
+At the start the game could not get through its opening cutscene: the device
+was removed every time. This is the order things were found and fixed, with
+what each change measured. The switches named here are all on by default
+unless said otherwise.
+
+### 1. The cutscene crash: the driver's shader heap
+
+- **Cause.** The NVIDIA driver keeps the code of every pipeline state that is
+  bound in a per-application heap of 256-byte entries, capped at 512 MB
+  (2,097,152 entries). It grows only when a pipeline is bound, in steps of
+  about 100k entries, and never shrinks. The title creates ~50,000 pipelines;
+  past the cap the driver returns `E_INVALIDARG` and the device is removed.
+  Each growth step also stalls the driver: one creation took 4.7 s.
+- **Fix: release idle pipelines** (`crates/larp-gpu/src/pipeline/`). A bound
+  pipeline state is released after `LARP_PSO_IDLE_S` (30) seconds idle, and
+  past `LARP_PSO_HELD_MAX` (1500) held, the least recently used go, never one
+  bound in the last 30 frames or 2 s. Tuning on the cutscene: 10 s idle
+  rebuilt too often, 60 s with no cap crashed, a cap of 1000 thrashed (0.5
+  fps), 2500 grew the heap twice (a 4.8 s frame); 1500 held.
+- **Spares.** A released pipeline is made again at once, unbound, by two
+  background threads, so the next bind finds it ready (`LARP_PSO_SPARE_S`,
+  300 s, drops unused spares).
+- **Predicted pipelines** (`LARP_PIPELINES_LISTED`). Every pipeline a draw asked
+  for is listed in the cache folder; the next start keeps those as spares
+  instead of releasing them after warming.
+- **Blobs kept in memory** (`LARP_BLOBS_KEPT_MB`, 512). A pipeline made again
+  re-read its compiled blob from disk (2.4 ms average, up to 230 ms while
+  textures streamed). Kept in memory: the longest remake fell to 32 ms.
+- **The lasting fix: a bigger heap.** `larp nv-profile --mb 1024` raises the
+  driver's heap for `larp.exe` (see below). With the heap known to be larger,
+  larp scales the held cap with it (1500 x heap / 512, so 3000 at 1024 MB):
+  pipelines given back for room went from ~15,500 a run to 0, and the
+  countryside's median frame from 47.5 to 33.6 ms. Also set the driver's
+  **Shader Cache Size** to Unlimited: at the ~10 GB default it evicted entries
+  and later starts recompiled (8+ minutes to load instead of ~50 s).
+
+### 2. Cutscene hitches
+
+- **Upload heaps.** The 0.6-1.45 s frames in the cutscene were a burst of
+  streamed mips making the storage workers each create a 128 MiB upload heap
+  at once: each creation holds the driver 85-130 ms, and every title thread's
+  command-list reset waited behind it; the heaps went back within a second,
+  so every burst repeated it. Now one thread makes heaps of a kind, and six
+  empty upload heaps are kept (`LARP_UPLOAD_HEAPS_KEPT`). The longest cut frame
+  went from 1309 to 259 ms, then to 163 ms with the blobs kept in memory.
+- **Fed graphics heap written in place** (`LARP_FED_MAPPED=0` for the old path).
+  The title's graphics heap is written straight into card memory the CPU maps,
+  with no copy queue and no waits: 36.0 to 33.2-34.3 ms a frame in the cut,
+  worst frame 226 to 173-206 ms.
+
+### 3. Frame rate in the cutscene
+
+- **DLSS preset E** (the CNN model) instead of M: on an RTX 30-series card the
+  transformer presets cost more. Cut average and 1% lows: M 23.8 / 12.9 fps,
+  K 25.0 / 14.4, E 27.1 / 15.3.
+- **Reflex stays on**: off was 25.4 / 13.5 fps against 27.1 / 15.3.
+- **`clzero` emulation.** The title zeroes memory with the console-only
+  `clzero`; on an Intel host each one traps, and 87% of the handler was
+  `VirtualQuery`. A per-thread cache of regions: 27.9 to 29.8 fps, 1% lows 16.3
+  to 18.5.
+- **DLSS Performance** (render scale 0.5 instead of 0.667): 26.5 to 32.7 fps,
+  1% lows 17.3 to 20.1. With these the cutscene is GPU-bound (card ~96% busy).
+
+### 4. The open world: hitches and the flight crash
+
+- **Fast movement in the city.** The spikes were host copies of newly
+  streamed buffers made inline in the frame's heap pass (0.5-1 ms each, 9-57 a
+  frame). Spare buffers are now made ahead on a background thread
+  (`LARP_COPY_SPARES`, 89% hit rate while flying): the pass went from 20.5 to
+  12.4 ms a frame, its worst from 65 to 35 ms, flying from 17.8 to 21.3 fps.
+- **Flight crash.** Flying fast over the map crashed after 10 s to 2 min. The
+  cause is a race in the title's own code: its queue drain counts a shared
+  byte down with a plain `dec` while other threads use `lock inc/dec`, so an
+  update is lost and the loop runs on an emptied array. Two same-length
+  patches (`apps/larp/src/queuefix.rs`, `LARP_QUEUE_FIX=0` to leave it) make
+  the count atomic and stop at an empty array: 12 minutes of flight, no crash.
+- **Card memory.** 128 MiB heaps on the card held 440-860 MB free inside them;
+  32 MiB heaps, each kept to one pool's pieces (`LARP_CARD_HEAP_MB`,
+  `LARP_HEAPS_BY_POOL`), 230-630 MB. On a 10 GB card that is texture budget.
+- **Driver background compiling off** (`LARP_DRIVER_BACKGROUND=on` to keep it).
+  The driver's ten "D3D Background Thread"s recompiled shaders for minutes,
+  on the cores the title's threads need. Downtown this measured no fps change
+  by itself; it frees those cores for whatever else runs (a stream encoder).
+
+### 5. What limits it now
+
+In the open world the card is only 60-70% busy: it waits 15-20 ms a frame for
+the title to submit. The limit is the CPU, the title's own threads plus larp's
+per-draw translation. Barrier drains are not the cost (removing them changed
+the card's busy time by nothing), and draw count is not either (halving it left
+the frame rate where it was). Lowering graphics settings gains little there;
+other programs taking cores matter more: in one profile larp's threads waited
+for a free core a third of the time.
+
+### 6. The settings it ended with
+
+`presets/rtx3080.ini` (see [RTX 3080 settings](#rtx-3080-settings)): 1440p
+output, DLSS Performance with the title's render scale at 3/4, sharpening 0.2,
+Reflex on, a 60 fps cap, motion blur off, shadows, grass and detail distance a
+step down. FSR frame generation (DLSS's needs an RTX 40-series) is left off:
+it breaks the game's UI.
+
 ## What this fork changes
 
 The work here targets frame pacing (1% lows) in heavy scenes, VRAM pressure in
