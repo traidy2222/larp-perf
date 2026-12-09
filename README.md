@@ -14,7 +14,7 @@ services: the layer's offline network block is kept.
 You need: Windows 10 or 11, an NVIDIA RTX card, and your own copy of the game
 (the folder with `game_scarlett_master.exe` in it).
 
-1. **Download** `larp-perf-v1.0-windows-nvidia.zip` from the
+1. **Download** `larp-perf-v1.2-windows-nvidia.zip` from the
    [Releases](../../releases/latest) page (on the right of this page).
 2. **Extract it.** Right-click the zip, *Extract All...*, and put it anywhere
    except inside the game's folder, for example `C:\Games`. You get a
@@ -229,6 +229,14 @@ are on by default; the rest are opt-in switches to try and compare.
     (`shaders/replace`).
   - Both change the translator, so v1.1 rebuilds the shader cache once on the
     first start (about 30 to 60 minutes).
+- **Black and flashing objects on NVIDIA** (official PR #2811): the pixel
+  programs of mesh-shader pipelines read stale user data on NVIDIA cards, so
+  objects could draw black, grey or flicker. Every graphics-stage user-data
+  read now adds a host-zeroed dword that keeps the read live. NVIDIA hosts only.
+- **Blocky tiled shadows** (official PR #432): the tiled shadow programs now
+  translate exactly on 32-lane hosts.
+- v1.2 changes the translator again, so the first start after updating from
+  v1.1 rebuilds the shader cache once (about 25 to 45 minutes on the test PC).
 
 ### Audio
 
@@ -253,6 +261,8 @@ are on by default; the rest are opt-in switches to try and compare.
 
 ### Streaming
 
+- **Archive reads on one file handle per worker** (official PR #3951): the
+  DirectStorage workers no longer share a handle, which shortens loading.
 - **DirectStorage queues.** Requests are served fairly, so one large read no
   longer holds up the small ones behind it.
 - **Worker count.** The number of workers scales with RAM and core count (12
@@ -260,6 +270,18 @@ are on by default; the rest are opt-in switches to try and compare.
 
 ### Camera and view
 
+- **Object detail distance holds** (official PR #1937): the title sets its
+  world LOD scale back to 1.0 about 40 seconds into a run and ignored a
+  `lod_scale` set in the settings; it is now put back every frame.
+- **Frame generation no longer interpolates the UI** (official commit
+  0739949c): before the interface is drawn over the picture, the picture is
+  copied and handed to FSR frame generation as its HUD-less input, so the
+  minimap and HUD stay sharp instead of doubling. `LARP_FG_HUDLESS=0` turns the
+  capture off. Frame generation is still opt-in (`-FrameGen`); with Windows HDR
+  on the capture does not apply and the HUD can still ghost.
+- **Texture sharpness under upscaling** (official PR #2018, still open
+  upstream, opt-in): `LARP_MIP_BIAS=auto`, `auto-soft` or a number adds a
+  sampler mip bias while DLSS or FSR is active. Off by default.
 - **First person** (`crates/larp-hle/src/firstperson.rs`, official PR #86).
   Press **F7**, or use the Picture page of the F10 menu, to see through the
   character's eyes on foot and driving. `LARP_FIRST_PERSON=1` starts with it on.

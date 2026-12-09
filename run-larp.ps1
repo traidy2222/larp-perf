@@ -36,7 +36,7 @@ param([switch]$Check, [switch]$Log, [switch]$LowVram, [switch]$FrameGen, [switch
 
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
-$exe  = Join-Path $repo 'target\release\larp.exe'
+$exe  = $(if ($env:LARP_EXE) { $env:LARP_EXE } else { Join-Path $repo 'target\release\larp.exe' })
 $game = 'C:\thetitle\the.titile.Xbox.v1.0.2.1'
 
 if (-not (Test-Path $exe)) { throw "larp.exe not built: run .\build-larp.ps1 first" }
@@ -80,7 +80,7 @@ if ((Test-Path $preset) -and ($Preset3080 -or -not (Test-Path $settingsFile))) {
 }
 # Mods (larp's mods.rs): DLLs exporting larp_mod_main, run on the game thread each frame.
 # -World is -Mods: free roam is the larp_freemode mod (target\release\larp_freemode.dll put in the mods folder).
-if ($Mods -or $World) { $env:LARP_MODS = Join-Path $env:LOCALAPPDATA 'larp\mods' } else { Remove-Item env:LARP_MODS -ErrorAction SilentlyContinue }
+if ($Mods -or $World) { $env:LARP_MODS = $(if ($env:LARP_MODS_DIR) { $env:LARP_MODS_DIR } else { Join-Path $env:LOCALAPPDATA 'larp\mods' }) } else { Remove-Item env:LARP_MODS -ErrorAction SilentlyContinue }
 # Files the title must not find (larp-hle files.rs), comma separated names.
 if ($Hide) { $env:LARP_HIDE_FILES = $Hide -join ',' } else { Remove-Item env:LARP_HIDE_FILES -ErrorAction SilentlyContinue }
 # Device-removed data (larp's host.rs, `LARP_D3D12_DRED`): no shader or pipeline changes, nothing recompiles.

@@ -78,6 +78,9 @@ fn build() -> &'static [u8; 32] {
         // the environment says.
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
+            // And whether the host is NVIDIA's, whose graphics stages read user
+            // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+            u8::from(larp_shader::emit::host_nvidia()),
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
