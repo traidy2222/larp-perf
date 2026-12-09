@@ -408,6 +408,51 @@ pub mod game_mode {
     pub const BARE: u32 = 0xFF2E_93E0;
 }
 
+/// The title's 16-bit range allocator, whose two defects are issue #395's:
+/// the slot ensure reads a slot's two sizes outside the allocator's lock and
+/// only then runs helpers that each lock around themselves, so two workers
+/// can both pass the size test on one slot and overwrite a live node (the
+/// lists take a cycle: a walker spins, or a link becomes -1); and
+/// `is_free_node` accepts -1 as an index, which the merge then scales by the
+/// node's 20 bytes into a write far outside the array. Both fixes are ported
+/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
+/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// same sites, same mechanism, with the detour's relay and copy of the
+/// displaced instructions built by `larp_loader::detour` (`apps/larp`
+/// `hooks.rs` `range_allocator`).
+#[derive(Debug, Clone, Copy)]
+pub struct RangeAllocator {
+    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`, `.pdata`
+    /// `0xBC0380..0xBC0442`, one caller at `+0x82CD41`): reads slot A's and
+    /// slot B's sizes, then frees and allocates on whichever is short, and
+    /// ends in a tail call that reads the slot again. Wrapped whole so the
+    /// read, the four helper calls and the tail call are one step under the
+    /// allocator's lock.
+    pub slot_ensure: Function,
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (`+0x4B40`, which counts its owner's
+    /// re-entries) and its unlock entry (`+0x4D9DAB0`). The helpers the slot
+    /// ensure calls take the same object, so the wrapper's lock nests.
+    pub lock_object: usize,
+    pub lock: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`), `je` -> `jbe`: the two
+    /// list heads are the array's last two nodes (`capacity-2`,
+    /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
+    /// half, -1 included, and every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
+    /// `+0x908F02E`) and the two reserved list heads (u16,
+    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
+    /// the capacity's last two nodes. Logged once at the first slot ensure,
+    /// to see on the running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -1186,6 +1231,10 @@ pub struct Hooks {
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    /// The title's 16-bit range allocator: its slot ensure wrapped in the
+    /// allocator's own lock, and its free-node check made to reject the -1
+    /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
+    pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1236,6 +1285,7 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    pub first_person: Option<FirstPerson>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1249,6 +1299,15 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, its `sas` branch, 3c3ed03):
+    /// the jump to where the title turns the last frame's camera towards
+    /// this one when the turn between them is above a rate (about 330
+    /// degrees a second) times the frame's time. The motion vectors are made
+    /// from that last camera, so a fast turn's are far too short (at 30
+    /// degrees a frame 105 pixels where 530 are true), and the upscaler and
+    /// frame generation draw things twice and break up what the camera
+    /// follows. Made nops of its length: the way of a slow turn.
+    pub turn_limit: Option<Load>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1653,6 +1712,27 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         leftover_break: (0x247_AF2B, [0x76, 0x01, 0xCC], [0xEB, 0x01, 0xCC]),
     }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
+    range_allocator: Some(RangeAllocator {
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
+    }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
             rva: 0x7E_93F0,
@@ -1946,9 +2026,60 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    first_person: Some(FirstPerson {
+        // push r15, r14, rsi, rdi, rbx.
+        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        view_state: 0x507_3C20,
+        view_mode_at: 0x98,
+    }),
+    // ja +326h becomes nops.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
 }];
+
+/// The title's first-person view, which no control of its reaches
+/// (`larp_hle::firstperson`). Seen working in this build on foot and in a
+/// car (2026-12-04, under another layer, from the same hook). What did not
+/// work there: asking for the camera's hash at the camera switch
+/// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
+/// +0xBEE) leaves the camera at the hips; the class
+/// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    /// The camera selector, on the title's camera thread: it picks the
+    /// first-person camera (metadata hash 0xE7F48565, the one the phone
+    /// uses in a car) when the title's own test (title+0xB79480) finds the
+    /// view mode 2. Its arguments are not known: the hook keeps every
+    /// register.
+    pub select: Function,
+    /// Offset in the image of the accessor (no arguments) of the object
+    /// that holds the view mode, a u32 at `view_mode_at` in it.
+    pub view_state: usize,
+    pub view_mode_at: usize,
+}
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The turn limit is one `ja rel32` made nops of the same length: the way
+    /// of a slow turn, with nothing else in the function moved.
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("1.0.2.1 turn_limit entry");
+        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
 }

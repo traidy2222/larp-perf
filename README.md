@@ -222,6 +222,13 @@ are on by default; the rest are opt-in switches to try and compare.
   - Changing them, or any translator source, invalidates the shader cache.
     Expect one long recompile on the next start.
 - The shader cache key takes wave32 hosts into account.
+- **Blocky water fixed** (two causes):
+  - SSR reflections no longer resolve in 4x4 squares: a reciprocal that feeds
+    a rounding is now rounded the way the card does it (official PR #3251).
+  - The missing water compute shader (`1aa247ed3653b616`) is replaced
+    (`shaders/replace`).
+  - Both change the translator, so v1.1 rebuilds the shader cache once on the
+    first start (about 30 to 60 minutes).
 
 ### Audio
 
@@ -251,7 +258,32 @@ are on by default; the rest are opt-in switches to try and compare.
 - **Worker count.** The number of workers scales with RAM and core count (12
   on a 32 GB, 20-thread PC). `LARP_DSTORAGE_WORKERS=<n>` overrides it.
 
+### Camera and view
+
+- **First person** (`crates/larp-hle/src/firstperson.rs`, official PR #86).
+  Press **F7**, or use the Picture page of the F10 menu, to see through the
+  character's eyes on foot and driving. `LARP_FIRST_PERSON=1` starts with it on.
+- **Camera turn limit lifted** (official PR #3362): fast camera turns no
+  longer smear or tear. `LARP_TURN_LIMIT=1` leaves the title's limit alone.
+
 ### Crashes and hitches
+
+- **Fixes ported from the official main line** (all of them small, and each one
+  checked against our tree):
+  - A crash after about 30 minutes of play, "index out of bounds" while
+    building a descriptor table (#3844).
+  - A draw with a vertex range past 4 billion could read a tiny span (#3546).
+  - A reallocated big block's bookkeeping entry is dropped before the block
+    moves (#2537).
+  - Sampler records in a heap of views become null views (#3196), packed ray
+    tracing index buffers are sized from every block record (#2282), enhanced
+    barrier scopes are normalised (#2389), and a DRED page fault is read as a
+    sign-extended address (#2484).
+  - Loader and file hardening: static TLS reach (#2476), PE section ranges
+    (#3180), import library parsing (#2325), replay TLS slots (#2274),
+    UNC media URLs (#2310), `..` in paths (#2317), `LARP_STACKS` times (#3250).
+  - Less work in the submit path: fixed-function state deduplicated (#1557),
+    copy-back sources deduplicated (#2226).
 
 - **Flight crash** (`apps/larp/src/queuefix.rs`). A race in the title's own
   queue drain (a plain `dec` of a count other threads change with `lock`)

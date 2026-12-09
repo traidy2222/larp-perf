@@ -917,6 +917,28 @@ pub(crate) mod check {
             );
         }
     }
+
+    #[test]
+    fn objects_table_reuses_meeting_scratch_for_removals_and_replacements() {
+        let mut table = ObjectsTable::new();
+        let first = make_obj(0x1000, 0x1000, Heap::WcHeap, false);
+        assert!(table.insert_if_disjoint(&first));
+
+        let removed = table.remove_meeting(0x1000, 0x2000);
+        assert_eq!(removed.len(), 1);
+        let capacity = table.meeting_scratch.capacity();
+        assert!(capacity > 0);
+        drop(removed);
+
+        let second = make_obj(0x3000, 0x1000, Heap::WcHeap, false);
+        assert!(table.insert_if_disjoint(&second));
+        let replacement = make_obj(0x3000, 0x1000, Heap::WcHeap, false);
+        let (stale, changed) = table.insert_replacing(&replacement);
+        assert!(changed);
+        assert_eq!(stale.len(), 1);
+        assert!(table.meeting_scratch.capacity() >= capacity);
+        assert!(Arc::ptr_eq(table.map.get(&0x3000).unwrap(), &replacement));
+    }
 }
 
 // ----- The report -----
