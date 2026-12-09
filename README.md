@@ -14,7 +14,7 @@ services: the layer's offline network block is kept.
 You need: Windows 10 or 11, an NVIDIA RTX card, and your own copy of the game
 (the folder with `game_scarlett_master.exe` in it).
 
-1. **Download** `larp-perf-v1.2.1-windows-nvidia.zip` from the
+1. **Download** `larp-perf-v1.2.2-windows-nvidia.zip` from the
    [Releases](../../releases/latest) page (on the right of this page).
 2. **Extract it.** Right-click the zip, *Extract All...*, and put it anywhere
    except inside the game's folder, for example `C:\Games`. You get a
@@ -189,6 +189,12 @@ the open world, and audio (phone calls, crackle while driving). Most changes
 are on by default; the rest are opt-in switches to try and compare.
 
 ### GPU and memory
+
+- **Frame generation start** (v1.2.2): `START-framegen.cmd` in the package starts with
+  FSR frame generation 2x (`LARP_FRAME_GENERATION=2x`, `LARP_FRAME_GENERATOR=fsr`);
+  the interface is drawn after the generated picture since v1.2. The real frame
+  rate is unchanged; about twice as many pictures are shown.
+
 
 - **v1.2.1 CPU trims** (official PRs #2256, #2252, #2416, #1733, #2165, ported):
   the background archive and audio decoder threads are kept on the slower cores
