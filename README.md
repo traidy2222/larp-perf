@@ -17,7 +17,7 @@ was removed every time. This is the order things were found and fixed, with
 what each change measured. The switches named here are all on by default
 unless said otherwise.
 
-### 1. The cutscene crash: the driver's shader heap
+### 1. The cutscene crash: the driver's shader heap and an overfilled card
 
 - **Cause.** The NVIDIA driver keeps the code of every pipeline state that is
   bound in a per-application heap of 256-byte entries, capped at 512 MB
@@ -47,6 +47,31 @@ unless said otherwise.
   countryside's median frame from 47.5 to 33.6 ms. Also set the driver's
   **Shader Cache Size** to Unlimited: at the ~10 GB default it evicted entries
   and later starts recompiled (8+ minutes to load instead of ~50 s).
+
+- **Second cause: the card overfilled** (`crates/larp-gpu/src/cardroom.rs`).
+  Windows gives the process a share of the card whatever other programs hold:
+  on the 10 GB card, with ~1.3 GB held by the desktop, a browser and the like,
+  the budget stayed at 8.8-8.9 GB while only 8.3 GB were free. The card ran
+  full and Windows moved allocations out and back hundreds of times a second
+  in the heaviest cuts until the driver failed a submission (eight removals,
+  each 90-140 s into the same cutscene). larp now reads the card-wide
+  "Dedicated Usage" counter, works out what the other programs hold, and goes
+  by the lower of the two budgets. Texture streaming takes its budget from the
+  same figures (`LARP_STREAM_AUTO=0` to turn it off).
+- **How it was found.** The device-removed data and the debug layer never said
+  which call failed, so larp got tools of its own (off in larp itself;
+  `run-larp.ps1` turns the breadcrumbs on, `-NoCrumbs` off):
+  - `LARP_CRUMBS=1`: breadcrumbs the card writes as it reaches each pipeline,
+    read back after a removal: where the card stood.
+  - Each thread's last D3D12 calls (submissions, presents, pipeline and
+    resource creation) logged on a removal, timed to the microsecond to line
+    up with a GPU trace (`crates/larp-gpu/src/calls.rs`).
+  - `LARP_UMD_CATCH=1` (`run-larp.ps1 -UmdCatch`): catches the NVIDIA driver's
+    own report of a submission it failed. `LARP_UMD_EINVAL=1` stops at the
+    `E_INVALIDARG` from the heap; `LARP_UMD_WATCH=1` logs the heap's entry
+    count as it grows. These are what showed the 512 MB cap.
+  - `LARP_LISTS_APART=1`, `LARP_PIPELINES_APART=1`: one list or pipeline per
+    call, so a failure names it.
 
 ### 2. Cutscene hitches
 
@@ -178,6 +203,13 @@ are on by default; the rest are opt-in switches to try and compare.
 - **Audio lock.** The optional `LARP_AUDIO_LOCK=1` serializes the voice
   updates.
 - **APU heap overflow.** A heap overflow in the APU is fixed.
+- **TVs, phone calls and reverb** (`crates/larp-hle/src/modules/dsp/convolve.rs`).
+  The audio DSP's convolution is computed on the CPU (ported from the VIctory
+  fork's audio work), so those effects play. `LARP_DSP_CONVOLVE=0` skips it.
+  - Its output is scaled by 2 (`LARP_DSP_GAIN`): at the textbook scale TVs
+    and calls were quiet next to the rest of the mix.
+  - Fades ramp across each block (`LARP_DSP_RAMP=0` to not): a fade jumped at
+    every block's edge, a click each block while a TV, call or reverb faded.
 
 ### Streaming
 
@@ -204,6 +236,32 @@ are on by default; the rest are opt-in switches to try and compare.
 - **Smaller card heaps, one pool each.** 32 MiB heaps on the card, each holding
   one pool's pieces: 440-860 MB free inside 128 MiB heaps became 230-630 MB on
   a 10 GB card. `LARP_CARD_HEAP_MB`, `LARP_HEAPS_BY_POOL=0`.
+
+### Live control, settings and mods
+
+- **Live control** (`crates/larp-hle/src/control.rs`). With
+  `LARP_CONTROL=<file>` (`run-larp.ps1` always sets it), a running game takes
+  commands appended to a file: settings, screenshots, memory and stack
+  reports, pad input, mod calls. Answers go to the log.
+- **`larp-mcp`** (`apps/larp-mcp`): an MCP server over that file, so an AI
+  agent can watch and drive a run (status, log, settings, screenshots,
+  frame times).
+- **Settings changed live.** The F10 settings can be changed while the game
+  runs, and saved and restored as named snapshots. A setting given by an
+  environment variable is pinned unless `LARP_SETTINGS_UNPIN=1`.
+- **Mods** (`crates/larp-mod-api`). DLLs in `%LOCALAPPDATA%\larp\mods` are
+  loaded at start and reloaded within seconds when one is copied in or
+  removed (`LARP_MODS`, `LARP_MODS_WATCH`). The API gives:
+  - typed calls for every native in this build (~6,800, about 1,800 named);
+  - menus, text panels, typed text and saved values;
+  - native calls run through a guard, so a bad argument fails the call
+    instead of crashing the game (`apps/larp/src/guard.rs`).
+- **Script tools.** `LARP_SCRIPT_HOOK=1` hooks the natives scripts call:
+  `LARP_SCRIPT_TRACE` logs them, and `LARP_SCRIPT_BLOCK` or `mod block` turns
+  one off live.
+- **Mods included:** `larp-freemode` (straight into free roam from a save: the
+  story's scripts stop once the world is up), `example-trainer`, and
+  `larp-probe` (a live reverse-engineering tool; nothing in it is guarded).
 
 ### NVIDIA shader heap: `larp nv-profile`
 
