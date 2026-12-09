@@ -1199,6 +1199,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
                 .spawn(|| {
+                    crate::modules::placement::background_thread();
                     raise_decoder_priority();
                     let mut busy = Vec::new();
                     loop {

@@ -14,7 +14,7 @@ services: the layer's offline network block is kept.
 You need: Windows 10 or 11, an NVIDIA RTX card, and your own copy of the game
 (the folder with `game_scarlett_master.exe` in it).
 
-1. **Download** `larp-perf-v1.2-windows-nvidia.zip` from the
+1. **Download** `larp-perf-v1.2.1-windows-nvidia.zip` from the
    [Releases](../../releases/latest) page (on the right of this page).
 2. **Extract it.** Right-click the zip, *Extract All...*, and put it anywhere
    except inside the game's folder, for example `C:\Games`. You get a
@@ -164,6 +164,16 @@ the frame rate where it was). Lowering graphics settings gains little there;
 other programs taking cores matter more: in one profile larp's threads waited
 for a free core a third of the time.
 
+v1.2.1 profile (Tracy fine zones, 60 s at one open-world spot, about 9,000 draws a
+frame): the card is busy about 34 ms of a 41 ms frame, so the card alone sets a
+floor near 30 fps there. One title render phase (recording, no graphics work in
+it) takes about 15 ms a frame on one of the title's own worker threads while the
+others wait, and larp has no zone inside it. Lowering lighting and volumetric
+quality did not change the frame time, pinning the title's threads to other cores
+did not either, and trimming larp's per-draw CPU cost (0.62 to 0.41 ms per 1,000
+draws) did not move the frame rate. Cutting shader work on the card is the open
+lever.
+
 ### 6. The settings it ended with
 
 `presets/rtx3080.ini` (see [RTX 3080 settings](#rtx-3080-settings)): 1440p
@@ -179,6 +189,15 @@ the open world, and audio (phone calls, crackle while driving). Most changes
 are on by default; the rest are opt-in switches to try and compare.
 
 ### GPU and memory
+
+- **v1.2.1 CPU trims** (official PRs #2256, #2252, #2416, #1733, #2165, ported):
+  the background archive and audio decoder threads are kept on the slower cores
+  of Intel hybrid CPUs; per-draw table lookups, pipeline-bind bookkeeping and
+  the read path of the descriptor shadow do less work. No measurable frame rate
+  change in the open world; no shader cache change.
+- **Residency for pooled targets** (official PR #3288, open upstream): the alias
+  pool and the render-target heap pool get the same Critical or Elevated
+  priorities as committed targets. It matters only when the card's memory fills.
 
 - **Residency priorities** (`crates/larp-gpu/src/residency.rs`). Render
   targets and per-frame heaps are marked Critical or Elevated, and streamed
