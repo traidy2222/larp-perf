@@ -9,6 +9,39 @@ copy of the game. It is not affiliated with or endorsed by the game's
 developer or publisher. It never connects to the publisher's or Xbox's online
 services: the layer's offline network block is kept.
 
+## Install (no typing, no building)
+
+You need: Windows 10 or 11, an NVIDIA RTX card, and your own copy of the game
+(the folder with `game_scarlett_master.exe` in it).
+
+1. **Download** `larp-perf-v1.0-windows-nvidia.zip` from the
+   [Releases](../../releases/latest) page (on the right of this page).
+2. **Extract it.** Right-click the zip, *Extract All...*, and put it anywhere
+   except inside the game's folder, for example `C:\Games`. You get a
+   `larp-perf` folder. Don't run anything from inside the zip.
+3. **Double-click `NVIDIA-FIX-run-once.cmd`** and click *Yes* on the Windows
+   prompt. It raises the driver's shader memory for larp; without it the
+   opening cutscene can crash. Once per PC.
+4. **Double-click `SETUP.cmd`** and pick your game folder. Once.
+5. **Double-click `START.cmd`.** The first start builds the shader cache:
+   **30-60 minutes** on the first screen. Leave it alone. Later starts take
+   about a minute. Press Enter (or A) when it's ready.
+
+In the game: **F10** settings, **F9** performance panel.
+
+| Problem | Fix |
+|---|---|
+| "Windows protected your PC" | *More info*, then *Run anyway*. |
+| The window flashes and closes | Run `START.cmd` again and read the red text: it says what's missing. |
+| Picked the wrong folder | Run `SETUP.cmd` again. |
+| 8 GB card or less, textures popping | Use `START-series-s.cmd` instead. |
+| Starts slow again later | NVIDIA Control Panel, *Manage 3D settings*, *Shader Cache Size*: *Unlimited*. |
+| It crashed | Open an issue with `logs\play.log` from the `larp-perf` folder. |
+
+**Don't delete** `data\` (your saves) or `cache\` (the shader cache: the long
+first start again). The first start writes the RTX 3080 settings below at your
+screen's size; delete `data952987A\settings.ini` to get them back.
+
 ## From crashing to playable on an RTX 3080 (10 GB)
 
 This fork was tuned on an RTX 3080 10 GB with a 20-thread Intel CPU at 1440p.
