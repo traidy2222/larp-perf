@@ -291,7 +291,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
+    let buffer = crate::copyspares::take(crate::copyspares::Kind::Card, size)
+        .map(|(buffer, _)| buffer)
+        .or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -2040,7 +2042,10 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let buffer = match crate::copyspares::take(crate::copyspares::Kind::Card, size) {
+            Some((buffer, _)) => buffer,
+            None => host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?,
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -4366,6 +4371,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
+        let making = larp_tracy::zone_fine!("shadow: make a host copy");
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
@@ -4375,6 +4381,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        drop(making);
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -4540,7 +4547,10 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         shadow.mapped = true;
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let (buffer, data) = match crate::copyspares::take(crate::copyspares::Kind::Shared, size) {
+        Some(spare) => spare,
+        None => host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?,
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {

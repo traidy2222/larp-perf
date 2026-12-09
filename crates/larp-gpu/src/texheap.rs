@@ -59,6 +59,8 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_heap_of(heaps: *mut c_void, texture: *mut c_void) -> *mut c_void;
+    fn larp_d3d12ma_heap_taken(heaps: *mut c_void, heap: *mut c_void) -> u64;
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -188,4 +190,24 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+/// The heap of the pools `texture` was placed in, as a number that names
+/// it while it lives; 0 for a texture with a heap of its own or not placed
+/// here (or before the first texture).
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> usize {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
+    // SAFETY: the allocator is live for the run; the texture is live (the
+    // caller's reference), and the shim only looks its address up.
+    unsafe { larp_d3d12ma_heap_of(allocator.0, texture.as_raw()) as usize }
+}
+
+/// The bytes of the live pieces of heap `heap` (a [`heap_of`] number): the
+/// heap goes back to the system when this falls to 0. 0 for a heap with
+/// none (or gone).
+pub(crate) fn heap_taken(heap: usize) -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
+    // SAFETY: the allocator is live for the run; the shim only looks the
+    // number up.
+    unsafe { larp_d3d12ma_heap_taken(allocator.0, heap as *mut c_void) }
 }

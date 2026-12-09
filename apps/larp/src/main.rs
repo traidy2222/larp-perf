@@ -9,6 +9,7 @@ mod copyback;
 mod guard;
 mod heap_events;
 mod hooks;
+mod queuefix;
 mod inspect;
 mod mips;
 mod mods;
@@ -204,7 +205,10 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
-        } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        } => {
+            pipeline_room();
+            run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
+        }
         Command::Config => show_config(),
         Command::NvProfile { mb, remove, exes } => {
             let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
@@ -218,6 +222,31 @@ fn main() -> Result<()> {
             }
         }
     }
+}
+
+/// The pipeline states larp keeps bound (`LARP_PSO_HELD_MAX`, read by
+/// `larp_gpu::pipeline::make`) scale with the driver's heap of bound
+/// pipelines' code: 1,500 fits the default 512 MiB with room, and a heap made
+/// larger with `larp nv-profile` takes as many more. Past the cap the least
+/// recently bound are given back and made again, ~5 ms each at a bind: in the
+/// open world at 1,500 that was 50-80 a second, most where new ground streamed
+/// in, beside the slowest frames. An explicit `LARP_PSO_HELD_MAX` wins.
+fn pipeline_room() {
+    const HELD_PER_512_MB: u32 = 1500;
+    if std::env::var_os("LARP_PSO_HELD_MAX").is_some() {
+        return;
+    }
+    let own = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let Some(Some(mb)) = own.as_deref().and_then(nvprofile::query_heap_mb) else {
+        return;
+    };
+    if mb <= 512 {
+        return;
+    }
+    let held = HELD_PER_512_MB as u64 * u64::from(mb.min(4096)) / 512;
+    tracing::info!("pipelines: the driver's shader heap is {mb} MiB (larp nv-profile): {held} pipeline states kept bound");
+    // SAFETY: before the title or any thread of larp's starts.
+    unsafe { std::env::set_var("LARP_PSO_HELD_MAX", held.to_string()) };
 }
 
 fn show_config() -> Result<()> {

@@ -81,6 +81,25 @@ are on by default; the rest are opt-in switches to try and compare.
 - **Worker count.** The number of workers scales with RAM and core count (12
   on a 32 GB, 20-thread PC). `LARP_DSTORAGE_WORKERS=<n>` overrides it.
 
+### Crashes and hitches
+
+- **Flight crash** (`apps/larp/src/queuefix.rs`). A race in the title's own
+  queue drain (a plain `dec` of a count other threads change with `lock`)
+  crashed flights over the map after 10 s to 2 min. Two same-length patches
+  make it atomic and stop at an empty array: 12 min of flight with no crash.
+  `LARP_QUEUE_FIX=0` leaves the code as it is.
+- **Fast movement in the city** (`crates/larp-gpu/src/copyspares.rs`). Host
+  copies made inline in the frame's heap pass are made ahead instead: the
+  worst frames flying went from 20.5 to 12.4 ms. `LARP_COPY_SPARES=0` turns it off.
+- **Driver background compiling off.** The driver's "D3D Background Thread"s
+  recompiled shaders for minutes, on the cores the title's threads wait for.
+  `LARP_DRIVER_BACKGROUND=on` leaves it to the runtime.
+- **Upload heaps kept.** Making a 128 MiB upload heap holds the driver up
+  85-130 ms; six are kept spare (`LARP_UPLOAD_HEAPS_KEPT`).
+- **Smaller card heaps, one pool each.** 32 MiB heaps on the card, each holding
+  one pool's pieces: 440-860 MB free inside 128 MiB heaps became 230-630 MB on
+  a 10 GB card. `LARP_CARD_HEAP_MB`, `LARP_HEAPS_BY_POOL=0`.
+
 ### NVIDIA shader heap: `larp nv-profile`
 
 The NVIDIA driver gives each application 512 MB for compiled shader code by
@@ -97,6 +116,20 @@ larp.exe nv-profile --remove      # take the profile away (admin)
 Also set **Shader Cache Size** to *Unlimited* in the NVIDIA Control Panel.
 The default cache of about 10 GB is too small for this title, so entries get
 evicted and later starts recompile.
+
+## RTX 3080 settings
+
+`presets/rtx3080.ini` is the F10 settings file tuning on an RTX 3080 10 GB found
+best for playing and streaming at 1440p: DLSS Performance, the title's render
+scale 3/4, sharpening 0.2, Reflex on, a 60 fps cap, motion blur off, and sun,
+local, grass and see-through shadows, grass and object detail distance a step
+below the title's. `run-larp.ps1` puts it in place on a first start (no settings
+file yet); `run-larp.ps1 -Preset3080` puts it over an existing one (kept as
+`settings.ini.before-preset`). Frame generation stays off: FSR's (DLSS's needs an
+RTX 40-series) breaks the game's UI. `-FrameGen` turns it on.
+
+On such a PC the open world is CPU-bound (the card 60-70% busy): lowering
+graphics settings further gains little; closing other programs does more.
 
 ## Credits
 

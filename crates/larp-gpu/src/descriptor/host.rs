@@ -1550,6 +1550,54 @@ impl HostHeap {
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
+        if index >= self.count {
+            return self.make_locked(None, index, handle, by, again);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        // For a draw, the wait is timed only when another thread holds
+        // the lock.
+        #[cfg(feature = "diagnostics")]
+        let mut made = {
+            let free = if by == By::Draw {
+                drawstat::add(drawstat::LOOKED, 1);
+                self.made.try_lock().ok()
+            } else {
+                None
+            };
+            free.unwrap_or_else(|| {
+                let _blocked = (by == By::Draw).then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                self.made.lock().unwrap_or_else(|e| e.into_inner())
+            })
+        };
+        self.make_locked(Some(&mut made), index, handle, by, again)
+    }
+
+    /// [`HostHeap::mirror`] for a draw of each (slot, handle) of `slots`,
+    /// under one take of the lock over `made` for them all: the views in
+    /// the same order. For the frame's pass over the buffer views shaders
+    /// pick by index (`crate::draw`), whose thousands of slots a frame, each
+    /// taking the lock on its own, met the title's view copies and the
+    /// draws' bindings at it: 38 µs a slot in place of 2.5, passes of
+    /// 80-130 ms while the player flew over the city (2026-12-07).
+    pub(crate) fn mirror_many(&self, slots: &[(u32, Option<u64>)]) -> Vec<Option<View>> {
+        let _zone = larp_tracy::zone_fine!("views: mirror title slots together");
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .map(|&(index, handle)| {
+                let handle = handle?;
+                if index >= self.count {
+                    return self.make_locked(None, index, handle, By::Draw, false);
+                }
+                self.make_locked(Some(&mut made), index, handle, By::Draw, false)
+            })
+            .collect()
+    }
+
+    /// [`HostHeap::make_from`] with the lock over `made` held by the caller
+    /// (`None` only for a slot past the heap, which is not made).
+    fn make_locked(&self, made: Option<&mut Vec<u64>>, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
@@ -1585,23 +1633,7 @@ impl HostHeap {
             }
             return None;
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        // For a draw, the wait is timed only when another thread holds
-        // the lock.
-        #[cfg(feature = "diagnostics")]
-        let mut made = {
-            let free = if for_draw {
-                drawstat::add(drawstat::LOOKED, 1);
-                self.made.try_lock().ok()
-            } else {
-                None
-            };
-            free.unwrap_or_else(|| {
-                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
-                self.made.lock().unwrap_or_else(|e| e.into_inner())
-            })
-        };
+        let made = made?;
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -1613,7 +1645,10 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || made[index as usize] != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        if (again || made[index as usize] != current) && {
+            let _zone = larp_tracy::zone_fine!("views: freed and held?");
+            crate::texevents::freed_held(handle, view.as_ref(), for_draw)
+        } {
             return view;
         }
         let Some(view) = view else {
@@ -1718,7 +1753,10 @@ impl HostHeap {
             // have run before a list that reads this slot: the slot keeps
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
-            let event = crate::texevents::takes(&view);
+            let event = {
+                let _zone = larp_tracy::zone_fine!("views: texture registry");
+                crate::texevents::takes(&view)
+            };
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
@@ -1752,7 +1790,10 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            {
+                let _zone = larp_tracy::zone_fine!("views: note the buffer");
+                self.note_buffer(index, Some(&view));
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -1832,6 +1873,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
+                let _zone = larp_tracy::zone_fine!("views: make the host view");
                 make(&view, self.cpu(index))
             };
             if kept.is_none() && !self.sampler {
@@ -2484,10 +2526,13 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
+    let finding = larp_tracy::zone_fine!("views: the buffer's host copy");
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
+    drop(finding);
+    let _zone = larp_tracy::zone_fine!("views: make a buffer view");
     let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }

@@ -25,12 +25,19 @@ const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
+/// `NVAPI_ACCESS_DENIED`: a save without elevation, or while another program holds the settings.
+const ACCESS_DENIED: i32 = -175;
 
 /// What a refused write of the driver's settings says to the user: NvAPI
 /// answers [`INVALID_USER_PRIVILEGE`] outside an administrator prompt, and
 /// depending on the driver it does so already at the first write (setting,
 /// profile, application), not only when the session is saved.
 fn write_failed(call: &str, status: i32) -> anyhow::Error {
+    if status == ACCESS_DENIED {
+        return anyhow::anyhow!(
+            "{call}: the driver denied access ({status}): close NVIDIA Control Panel and the NVIDIA App, and run this from an administrator prompt"
+        );
+    }
     if status == INVALID_USER_PRIVILEGE {
         anyhow::anyhow!(
             "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
@@ -347,7 +354,6 @@ pub fn status(exes: &[String]) -> Result<()> {
 /// Read-only query for the startup advisor: returns `Some(Some(mb))` if NVIDIA
 /// driver is present and shader heap is set, `Some(None)` if NVIDIA driver is
 /// present and shader heap is still at default 512 MiB, or `None` if no NVIDIA driver.
-#[allow(dead_code)]
 pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     let drs = Drs::open().ok()?;
     let bytes = match drs.profile_of(exe).ok()? {

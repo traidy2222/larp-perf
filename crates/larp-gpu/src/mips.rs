@@ -155,13 +155,15 @@
 //! card's use is far under the target nothing is dropped, and the host
 //! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
 //! growing, and the kept side is dropped least recently kept first until
-//! the heaps' free space is the budget's reserve and what the use is past
-//! the target less the reserve: `free >= use + reserve - target`, so that
-//! what is in use and not free space fits under the target with the
-//! reserve, which the next textures take. With the use past the target
-//! from other pools that asks for more free space than the reserve, down
-//! to nothing kept: a heap all of whose textures went is given back to the
-//! system by the allocator. The measure is the heaps' free space and not
+//! the heaps' free space is the budget's reserve, which the next textures
+//! take. Dropping more lowers no use: a dropped texture's piece goes back
+//! to its heap, which stays while anything else is in it. While the use is
+//! past the target, the kept textures of heaps that hold nothing else are
+//! dropped, so that those heaps go back to the system, a heap at a time.
+//! Asking instead for `free >= use + reserve - target` emptied the store
+//! every frame on a card capped at 5900 MB, whose use was past the target
+//! from other pools: 20,000 to 64,000 kept textures dropped every 30 s with
+//! the use unchanged. The measure is the heaps' free space and not
 //! the system's figure alone, because a dropped texture's piece goes back
 //! to its heap and the heap stays while a texture is in it: the memory in
 //! use does not fall at once, and dropping while it is above a limit
@@ -1564,6 +1566,14 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+/// Frames between two looks for heaps all of whose textures are kept
+/// ([`Store::empty_heaps`]).
+const HEAPS_EVERY: u64 = 30;
+
+/// Heaps whose kept textures were dropped so that they go, and those
+/// textures' bytes, since the start.
+static HEAPS_EMPTIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// A texture of the store.
 struct Stored {
     hosted: Arc<Hosted>,
@@ -1574,6 +1584,9 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// The heap of the host textures' pools it is in (`crate::texheap::heap_of`),
+    /// found when it is kept; 0: none (a heap of its own) or not kept.
+    heap: usize,
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
@@ -1594,6 +1607,9 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// The frame of the last look for heaps all of whose textures are kept
+    /// ([`Store::empty_heaps`]).
+    heaps_looked: u64,
 }
 
 impl Store {
@@ -1643,7 +1659,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, heap: 0, hashes });
         true
     }
 
@@ -1662,6 +1678,7 @@ impl Store {
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
+        s.heap = s.hosted.made().map_or(0, crate::texheap::heap_of);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
@@ -1701,9 +1718,71 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        // The use is past the target. A dropped texture's piece goes back to
+        // its heap, which stays while anything else is in it, so dropping
+        // kept textures lowers no use, and they cost nothing where they are.
+        // What lowers it is a heap whose every texture is kept: those go, a
+        // heap at a time, while the use is past the target. Beyond that only
+        // the reserve is held free, for the next textures to take without a
+        // heap made for them ("The limit").
+        self.empty_heaps(frame, asked);
+        while free < f.reserve() {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
+        }
+    }
+
+    /// Drops the kept textures of the heaps all of whose textures are kept,
+    /// the heaps with the fewest kept bytes first, until heaps of `over`
+    /// bytes have gone: each then goes back to the system once its textures
+    /// have. Looked at every [`HEAPS_EVERY`] frames: a pass over the kept
+    /// textures.
+    fn empty_heaps(&mut self, frame: u64, over: u64) {
+        if over == 0 || frame < self.heaps_looked + HEAPS_EVERY {
+            return;
+        }
+        self.heaps_looked = frame;
+        let mut by_heap: HashMap<usize, (u64, Vec<u64>)> = HashMap::new();
+        for (&since, name) in &self.kept {
+            let Some(s) = self.by_name.get(name) else { continue };
+            if s.heap != 0 {
+                let e = by_heap.entry(s.heap).or_default();
+                e.0 += s.bytes;
+                e.1.push(since);
+            }
+        }
+        let mut whole: Vec<(u64, u64, Vec<u64>)> = by_heap
+            .into_iter()
+            .filter_map(|(heap, (kept, at))| {
+                let taken = crate::texheap::heap_taken(heap);
+                (taken > 0 && kept >= taken).then_some((kept, taken, at))
+            })
+            .collect();
+        whole.sort_unstable_by_key(|w| w.0);
+        let mut gone = 0u64;
+        for (kept, _, at) in whole {
+            if gone >= over {
+                break;
+            }
+            for since in at {
+                self.drop_at(since, frame);
+            }
+            gone += crate::texheap::BLOCK;
+            HEAPS_EMPTIED[0].fetch_add(1, Relaxed);
+            HEAPS_EMPTIED[1].fetch_add(kept, Relaxed);
+        }
+        if gone > 0 {
+            static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if said.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(10)) {
+                *said = Some(std::time::Instant::now());
+                tracing::info!(
+                    heaps = HEAPS_EMPTIED[0].load(Relaxed),
+                    kept_mb = HEAPS_EMPTIED[1].load(Relaxed) >> 20,
+                    over_mb = over >> 20,
+                    "kept mip textures: the use is past the target from other pools; the kept textures of heaps that hold nothing else were dropped, so that the heaps go (counts since the start)"
+                );
+            }
         }
     }
 
@@ -1718,7 +1797,13 @@ impl Store {
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let (&since, _) = self.kept.first_key_value()?;
+        self.drop_at(since, frame)
+    }
+
+    /// The texture kept at `since` leaves the store (counted): its bytes.
+    fn drop_at(&mut self, since: u64, frame: u64) -> Option<u64> {
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));

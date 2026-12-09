@@ -160,6 +160,7 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    crate::queuefix::install(image.base());
     // Script starts and the game mode's content, open to mods (world.rs).
     crate::world::install(&hash, image.base());
     crate::scripttrace::install(image.base());

@@ -32,7 +32,7 @@
   The variables set below give their options' starting values; F10 and larp-mcp can still change them for the
   rest of the run (LARP_SETTINGS_UNPIN), unless -Pinned. Remove a line to take the value from the settings file.
 #>
-param([switch]$Check, [switch]$Log, [switch]$LowVram, [switch]$FrameGen, [switch]$Mods, [switch]$World, [string[]]$Hide = @(), [switch]$Dred, [switch]$Aftermath, [int]$CardBudget = 0, [switch]$MemReport, [switch]$Pinned, [switch]$NoCrumbs, [switch]$PipelinesApart, [switch]$ListsApart, [switch]$NoReflex, [switch]$UmdCatch, [Parameter(ValueFromRemainingArguments)] $TitleArgs)
+param([switch]$Check, [switch]$Log, [switch]$LowVram, [switch]$FrameGen, [switch]$Preset3080, [switch]$Mods, [switch]$World, [string[]]$Hide = @(), [switch]$Dred, [switch]$Aftermath, [int]$CardBudget = 0, [switch]$MemReport, [switch]$Pinned, [switch]$NoCrumbs, [switch]$PipelinesApart, [switch]$ListsApart, [switch]$NoReflex, [switch]$UmdCatch, [Parameter(ValueFromRemainingArguments)] $TitleArgs)
 
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
@@ -58,7 +58,8 @@ $env:LARP_REFLEX         = $(if ($NoReflex) { 'off' } else { 'on' })
 # AMD's FidelityFX runtime (FSR 3.1 on this card), for FSR frame generation and the FSR upscaler option.
 $env:LARP_FSR_PATH = Join-Path $repo 'target\release\fsr'
 # Frame generation: DLSS's needs an RTX 40-series or newer, so on the 3080 it is FSR's, on top of DLSS
-# upscaling. -FrameGen turns it on (60 fps cap -> ~120 shown); otherwise off.
+# upscaling. -FrameGen turns it on (60 fps cap -> ~120 shown); otherwise off: the generated frames
+# break the game's UI (menus and HUD).
 if ($FrameGen) {
   $env:LARP_FRAME_GENERATION = '2x'
   $env:LARP_FRAME_GENERATOR  = 'fsr'
@@ -66,6 +67,17 @@ if ($FrameGen) {
   $env:LARP_FRAME_GENERATION = 'off'
 }
 if ($LowVram) { $env:LARP_TEXTURE_DETAIL = '1' }
+# The settings file for an RTX 3080 (presets\rtx3080.ini): put in place on a first start (no settings file
+# yet), or with -Preset3080 over the one there (kept as settings.ini.before-preset).
+$settingsDir = Join-Path $env:LOCALAPPDATA 'larp\data\7952987A'
+$settingsFile = Join-Path $settingsDir 'settings.ini'
+$preset = Join-Path $PSScriptRoot 'presets\rtx3080.ini'
+if ((Test-Path $preset) -and ($Preset3080 -or -not (Test-Path $settingsFile))) {
+  New-Item -ItemType Directory -Force $settingsDir | Out-Null
+  if (Test-Path $settingsFile) { Copy-Item $settingsFile "$settingsFile.before-preset" -Force }
+  Copy-Item $preset $settingsFile -Force
+  Write-Host "settings: presets\rtx3080.ini put in place"
+}
 # Mods (larp's mods.rs): DLLs exporting larp_mod_main, run on the game thread each frame.
 # -World is -Mods: free roam is the larp_freemode mod (target\release\larp_freemode.dll put in the mods folder).
 if ($Mods -or $World) { $env:LARP_MODS = Join-Path $env:LOCALAPPDATA 'larp\mods' } else { Remove-Item env:LARP_MODS -ErrorAction SilentlyContinue }

@@ -1545,12 +1545,16 @@ fn create() -> windows::core::Result<Host> {
         // The driver is loaded with the device.
         crate::umdcatch::install();
         enhanced_barriers(&device)?;
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
+        // The runtime's background work: the driver compiling shaders again
+        // on its "D3D Background Thread"s, for minutes after pipelines were
+        // made or loaded. While those threads ran, the same shot took
+        // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
+        // stopped (one run); downtown in the open world all ten of them
+        // were compiling while the card stood idle 25-38 ms a frame waiting
+        // for the title's threads, whose cores they share. Off by default
+        // (`LARP_DRIVER_BACKGROUND=on` leaves it to the runtime): the card
+        // has room for the shaders it then keeps.
+        background_work(&device);
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1609,6 +1613,34 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
         })
+    }
+}
+
+/// The driver's background shader work off, unless `LARP_DRIVER_BACKGROUND=on`
+/// (see where the device is made). Said in the log either way.
+fn background_work(device: &ID3D12Device) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
+    };
+    if std::env::var("LARP_DRIVER_BACKGROUND").is_ok_and(|v| v.trim().eq_ignore_ascii_case("on")) {
+        tracing::info!("host device: the driver's background shader work is left on (LARP_DRIVER_BACKGROUND=on)");
+        return;
+    }
+    let Ok(device6) = device.cast::<ID3D12Device6>() else {
+        tracing::info!("host device: no ID3D12Device6; the driver's background shader work is left on");
+        return;
+    };
+    // SAFETY: a plain device call, with no event and no answer asked for.
+    match unsafe {
+        device6.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            None,
+            None,
+        )
+    } {
+        Ok(()) => tracing::info!("host device: the driver's background shader work is off (LARP_DRIVER_BACKGROUND=on keeps it)"),
+        Err(e) => tracing::warn!("host device: the driver's background shader work could not be turned off ({e})"),
     }
 }
 
@@ -8793,9 +8825,18 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // Run sweep without draining the GPU pipeline: stage::sweep and
-            // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
-            // refcounts, and deferred retirement (`retire_release`).
+            // With the present sent ahead nothing else brings a moment
+            // with nothing in the air: one is made for the sweep. (The
+            // community fork drops this settle, but it relies on a deferred
+            // retirement, `retire_release`, that this tree does not have.)
+            #[cfg(feature = "diagnostics")]
+            let waiting = std::time::Instant::now();
+            self.settle(&mut submitted, WHY_SYNC);
+            #[cfg(feature = "diagnostics")]
+            {
+                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }

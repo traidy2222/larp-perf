@@ -108,6 +108,11 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// The budget the launch asked for ([`ask`]), in bytes; 0: none.
+pub(crate) fn asked() -> u64 {
+    ASKED.load(Relaxed)
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {
@@ -178,7 +183,13 @@ fn look() -> (Option<Figures>, u64) {
     });
     if let Some(f) = l.figures {
         let mut auto = AUTO.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(level) = auto.look(Instant::now(), f.used, f.target()) {
+        // Free space inside the streamed textures' heaps: a dropped level's
+        // pieces go back there and the heap stays, so while that free space
+        // covers what the use is over by, a level down lowers the use by
+        // little (an 8 GB card's run: textures 480 MB smaller, the use 125
+        // MB lower, with 450-670 MB free in the heaps).
+        let free = crate::texheap::bytes().map_or(0, |[heaps, taken]| heaps.saturating_sub(taken));
+        if let Some(level) = auto.look(Instant::now(), f.used, f.target(), free) {
             AUTO_DROP.store(u64::from(level), Relaxed);
             tracing::info!(
                 "card memory: the use {} MB is {} the target {} MB: streamed textures {level} levels below the title's \
@@ -268,9 +279,12 @@ impl AutoDrop {
         Self { level: 0, over_since: None, under_since: None, changed: None }
     }
 
-    /// One look at the use: the new level where it changes.
-    pub(crate) fn look(&mut self, now: Instant, used: u64, target: u64) -> Option<u32> {
-        let over = used > target;
+    /// One look at the use: the new level where it changes. `free`: the
+    /// free space inside the streamed textures' heaps; while it covers what
+    /// the use is over by, no level down is taken (it would not lower the
+    /// use), and the use counts as over for no step up either.
+    pub(crate) fn look(&mut self, now: Instant, used: u64, target: u64, free: u64) -> Option<u32> {
+        let over = used > target && free < used - target;
         let well_under = used.saturating_add(BACK_ROOM) < target;
         self.over_since = if over { Some(self.over_since.unwrap_or(now)) } else { None };
         self.under_since = if well_under { Some(self.under_since.unwrap_or(now)) } else { None };
@@ -330,6 +344,15 @@ pub(crate) fn may_place(bytes: u64) -> bool {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
     may
+}
+
+/// Whether a spare buffer of `bytes` for a later copy (`crate::copyspares`)
+/// may be made in the card's memory: as [`may_place`] would allow a copy,
+/// with half its room, and nothing counted.
+pub(crate) fn room_for_spare(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    let bound = (f.allowed / 10 * 8).min(f.target());
+    f.used + PLACED_SINCE.load(Relaxed) + 2 * bytes <= bound
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -461,41 +484,53 @@ mod tests {
     fn a_level_down_after_the_use_stays_over() {
         let t0 = Instant::now();
         let mut a = AutoDrop::new();
-        assert_eq!(a.look(t0, 8 * GB, 7 * GB), None);
-        assert_eq!(a.look(t0 + Duration::from_secs(1), 8 * GB, 7 * GB), None);
-        assert_eq!(a.look(t0 + Duration::from_secs(2), 8 * GB, 7 * GB), Some(1));
+        assert_eq!(a.look(t0, 8 * GB, 7 * GB, 0), None);
+        assert_eq!(a.look(t0 + Duration::from_secs(1), 8 * GB, 7 * GB, 0), None);
+        assert_eq!(a.look(t0 + Duration::from_secs(2), 8 * GB, 7 * GB, 0), Some(1));
         // Not again before it settles, however long it stays over.
-        assert_eq!(a.look(t0 + Duration::from_secs(9), 8 * GB, 7 * GB), None);
-        assert_eq!(a.look(t0 + Duration::from_secs(12), 8 * GB, 7 * GB), Some(2));
+        assert_eq!(a.look(t0 + Duration::from_secs(9), 8 * GB, 7 * GB, 0), None);
+        assert_eq!(a.look(t0 + Duration::from_secs(12), 8 * GB, 7 * GB, 0), Some(2));
         // Two at most.
-        assert_eq!(a.look(t0 + Duration::from_secs(40), 8 * GB, 7 * GB), None);
+        assert_eq!(a.look(t0 + Duration::from_secs(40), 8 * GB, 7 * GB, 0), None);
     }
 
     #[test]
     fn a_look_under_starts_the_wait_again() {
         let t0 = Instant::now();
         let mut a = AutoDrop::new();
-        a.look(t0, 8 * GB, 7 * GB);
-        a.look(t0 + Duration::from_millis(1500), 6 * GB, 7 * GB);
-        assert_eq!(a.look(t0 + Duration::from_millis(2500), 8 * GB, 7 * GB), None);
-        assert_eq!(a.look(t0 + Duration::from_millis(4500), 8 * GB, 7 * GB), Some(1));
+        a.look(t0, 8 * GB, 7 * GB, 0);
+        a.look(t0 + Duration::from_millis(1500), 6 * GB, 7 * GB, 0);
+        assert_eq!(a.look(t0 + Duration::from_millis(2500), 8 * GB, 7 * GB, 0), None);
+        assert_eq!(a.look(t0 + Duration::from_millis(4500), 8 * GB, 7 * GB, 0), Some(1));
     }
 
     #[test]
     fn a_level_back_up_only_well_under_and_after_a_while() {
         let t0 = Instant::now();
         let mut a = AutoDrop::new();
-        a.look(t0, 8 * GB, 7 * GB);
-        assert_eq!(a.look(t0 + Duration::from_secs(2), 8 * GB, 7 * GB), Some(1));
+        a.look(t0, 8 * GB, 7 * GB, 0);
+        assert_eq!(a.look(t0 + Duration::from_secs(2), 8 * GB, 7 * GB, 0), Some(1));
         // Under, but not by a GB: stays.
         let s = t0 + Duration::from_secs(3);
-        a.look(s, 6 * GB + GB / 2, 7 * GB);
-        assert_eq!(a.look(s + Duration::from_secs(60), 6 * GB + GB / 2, 7 * GB), None);
+        a.look(s, 6 * GB + GB / 2, 7 * GB, 0);
+        assert_eq!(a.look(s + Duration::from_secs(60), 6 * GB + GB / 2, 7 * GB, 0), None);
         // Well under for 30 s: back up.
         let s = s + Duration::from_secs(61);
-        assert_eq!(a.look(s, 5 * GB, 7 * GB), None);
-        assert_eq!(a.look(s + Duration::from_secs(29), 5 * GB, 7 * GB), None);
-        assert_eq!(a.look(s + Duration::from_secs(30), 5 * GB, 7 * GB), Some(0));
-        assert_eq!(a.look(s + Duration::from_secs(90), 5 * GB, 7 * GB), None);
+        assert_eq!(a.look(s, 5 * GB, 7 * GB, 0), None);
+        assert_eq!(a.look(s + Duration::from_secs(29), 5 * GB, 7 * GB, 0), None);
+        assert_eq!(a.look(s + Duration::from_secs(30), 5 * GB, 7 * GB, 0), Some(0));
+        assert_eq!(a.look(s + Duration::from_secs(90), 5 * GB, 7 * GB, 0), None);
+    }
+
+    #[test]
+    fn no_level_down_while_the_heaps_free_space_covers_the_overage() {
+        let t0 = Instant::now();
+        let mut a = AutoDrop::new();
+        // Over by 1 GB with 1 GB free in the heaps: a drop would not lower it.
+        a.look(t0, 8 * GB, 7 * GB, GB);
+        assert_eq!(a.look(t0 + Duration::from_secs(5), 8 * GB, 7 * GB, GB), None);
+        // Less free than the overage: a level down as before.
+        a.look(t0 + Duration::from_secs(6), 8 * GB, 7 * GB, GB / 2);
+        assert_eq!(a.look(t0 + Duration::from_secs(8), 8 * GB, 7 * GB, GB / 2), Some(1));
     }
 }

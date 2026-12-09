@@ -115,7 +115,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::Diagnostics,
     Pool::AliasPool,
 ];
-const N: usize = POOLS.len();
+pub(crate) const N: usize = POOLS.len();
 
 impl Pool {
     /// Its name in the log line and on the panel (20 characters at most).
@@ -433,12 +433,13 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, asked: bool) {
     );
     let text = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}{}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
         mb(a.free[0]),
         mb(a.streamed_free),
+        crate::heaps::report(),
         mb(a.total(Place::Pc)),
         list(Place::Pc),
         mb(a.free[1]),

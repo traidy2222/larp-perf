@@ -167,7 +167,8 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio.
+/// ratio; where it asks for none, one for the card's budget under 10 GB
+/// ([`auto_budget`], [`card_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -187,13 +188,17 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let mut why = "--stream-budget".to_owned();
+    let mut asked = ASKED.load(Relaxed) & !0xFFFF;
+    if asked == 0 {
+        let Some(card) = card_budget() else { return };
+        let Some(auto) = auto_budget(own, card) else { return };
+        asked = auto & !0xFFFF;
+        why = format!("auto for a card budget of {} MB; LARP_STREAM_AUTO=0 keeps the title's", card >> 20);
+    }
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
@@ -218,12 +223,60 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({why}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         mb(0),
         mb(1)
     );
+}
+
+/// The card budget at or above which the title's own stream budget stays
+/// (a console's: the title's 6236 MB on a Series X fit a 10 GB card).
+const AUTO_FULL_AT: u64 = 10 << 30;
+/// The least share of the title's budget an automatic one keeps.
+const AUTO_LEAST: (u64, u64) = (1, 2);
+
+/// The pool budget for a card budget of `card` bytes, where the launch
+/// names none: under [`AUTO_FULL_AT`], the title's `own` in the ratio of
+/// the card's to it, and no less than [`AUTO_LEAST`] of the title's; none
+/// at or above it, or where that is not below the title's. The card's
+/// memory the layer takes for streamed textures and buffers follows what
+/// the title streams, so a smaller card needs the title to stream less
+/// (on a card capped at 5900 MB with the title's budget, the use stayed
+/// 0.5 to 1.4 GB past the target with textures two levels down).
+fn auto_budget(own: u64, card: u64) -> Option<u64> {
+    if own == 0 || card == 0 || card >= AUTO_FULL_AT {
+        return None;
+    }
+    let scaled = (u128::from(own) * u128::from(card) / u128::from(AUTO_FULL_AT)) as u64;
+    let least = own / AUTO_LEAST.1 * AUTO_LEAST.0;
+    let auto = scaled.max(least);
+    (auto < own).then_some(auto)
+}
+
+/// The card's budget for this process, in bytes: the system's for the
+/// default adapter (the one the layer's device is made on), or the
+/// launch's (`--card-budget`, `crate::cardmem`) where that is lower. None
+/// with `LARP_STREAM_AUTO=0`, or where the system says nothing. Asked at
+/// the pager's init, before the layer's device is made.
+fn card_budget() -> Option<u64> {
+    if std::env::var_os("LARP_STREAM_AUTO").is_some_and(|v| v == "0") {
+        return None;
+    }
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::core::Interface;
+    // SAFETY: plain DXGI queries with out values of ours.
+    let system = unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter: IDXGIAdapter3 = factory.EnumAdapters1(0).ok()?.cast().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).ok()?;
+        info.Budget
+    };
+    let asked = crate::cardmem::asked();
+    let card = if asked > 0 { system.min(asked) } else { system };
+    (card > 0).then_some(card)
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1038,4 +1091,36 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod auto_budget_tests {
+    use super::auto_budget;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_card_of_ten_gb_or_more_keeps_the_title_budget() {
+        assert_eq!(auto_budget(6236 * MB, 10 << 30), None);
+        assert_eq!(auto_budget(6236 * MB, 24 << 30), None);
+    }
+
+    #[test]
+    fn a_smaller_card_scales_it() {
+        let b = auto_budget(6236 * MB, 5900 * MB).unwrap();
+        assert_eq!(b / MB, 6236 * 5900 / 10240);
+        let b = auto_budget(6236 * MB, 7300 * MB).unwrap();
+        assert!(b > 4400 * MB && b < 4500 * MB);
+    }
+
+    #[test]
+    fn never_below_half() {
+        assert_eq!(auto_budget(6236 * MB, 2048 * MB), Some(3118 * MB));
+    }
+
+    #[test]
+    fn no_figures_no_budget() {
+        assert_eq!(auto_budget(0, 5900 * MB), None);
+        assert_eq!(auto_budget(6236 * MB, 0), None);
+    }
 }

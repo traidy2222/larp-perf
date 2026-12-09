@@ -1673,6 +1673,20 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
+impl Picked {
+    /// Whether `other` reads what this does: the same copy over the same
+    /// range, watched over the same memory, of the same table entry.
+    #[cfg(not(feature = "diagnostics"))]
+    fn same(&self, other: &Picked) -> bool {
+        let copies = match (&self.copy, &other.copy) {
+            (Some((a, af, at)), Some((b, bf, bt))) => std::sync::Arc::ptr_eq(a, b) && af == bf && at == bt,
+            (None, None) => true,
+            _ => false,
+        };
+        copies && self.watch == other.watch && self.entry == other.entry
+    }
+}
+
 impl Picks {
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
@@ -3614,16 +3628,36 @@ fn heap_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Hos
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         drop(which);
         let look = larp_tracy::zone!("heap pass: look at slots", "{} slots, all: {all}", slots.len());
+        // The slots' views made in batches of `BATCH`, each under one take
+        // of the host heap's lock (`HostHeap::mirror_many`): one take a slot
+        // met the title's view copies and the draws' bindings at the lock,
+        // 38 µs a slot in place of 2.5 while the player flew over the city.
+        const BATCH: usize = 64;
+        let mut batch: std::collections::VecDeque<(Option<u64>, Option<crate::descriptor::View>)> = Default::default();
+        #[cfg(feature = "diagnostics")]
+        let mut swept_batch: std::collections::VecDeque<Option<(bool, u64, u64)>> = Default::default();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
-            // For a slot of the sweep's share: whether the title wrote it
-            // since the pass began, and the counts now. Taken before the
-            // look, which may make a copy itself.
+            if batch.is_empty() {
+                let at = &slots[n..(n + BATCH).min(slots.len())];
+                // For a slot of the sweep's share: whether the title wrote
+                // it since the pass began, and the counts now. Taken before
+                // the look, which may make a copy itself.
+                #[cfg(feature = "diagnostics")]
+                swept_batch.extend(at.iter().enumerate().map(|(k, &i)| {
+                    (n + k >= named)
+                        .then(|| (host.buffer_changed(i), crate::descriptor::stage::seq(), crate::descriptor::ended_count()))
+                }));
+                let handles: Vec<(u32, Option<u64>)> = at.iter().map(|&i| (i, heap.handle(i))).collect();
+                let views = host.mirror_many(&handles);
+                batch.extend(handles.iter().map(|h| h.1).zip(views));
+            }
+            // (Without the sweep's checks, which want what the slot was, it
+            // is taken out below only if it changed.)
             #[cfg(feature = "diagnostics")]
-            let swept = (n >= named)
-                .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
-            let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let _before = picks.take(index);
+            #[cfg(feature = "diagnostics")]
+            let swept = swept_batch.pop_front().flatten();
+            let (handle, view) = batch.pop_front().unwrap_or_default();
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -3643,6 +3677,7 @@ fn heap_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Hos
                     }
                     // The copy the slot shows (`buffer_copy`), not the one
                     // the view's range alone would find.
+                    let _copy_zone = larp_tracy::zone_fine!("heap pass: the slot's copy");
                     crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
                         let copy = found.map(|((shadow, address, len), _)| {
                             #[cfg(feature = "diagnostics")]
@@ -3698,8 +3733,27 @@ fn heap_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::Hos
                     }
                 }
             }
+            #[cfg(feature = "diagnostics")]
             if let Some(now) = now {
                 picks.put(index, now);
+            }
+            // Most slots a pass looks at again read what they read: their
+            // place in the maps of spans and watches stands, and taking it
+            // out and putting it back was a third of the pass while the
+            // player flew over the city (2026-12-07).
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let unchanged = match (picks.slots.get(&index), &now) {
+                    (Some(was), Some(now)) => was.same(now),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !unchanged {
+                    picks.take(index);
+                    if let Some(now) = now {
+                        picks.put(index, now);
+                    }
+                }
             }
         }
         drop(look);

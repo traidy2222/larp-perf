@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use larp_mod_api::{Mod, larp_mod};
 
+mod mirror;
+mod watch;
+
 larp_mod!("probe", main);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -54,6 +57,78 @@ fn call(rva: usize, a: &[u64]) -> u64 {
         unlock(base + NATIVE_LOCK);
         r
     }
+}
+
+/// A ped's inventory, from its script handle (`title+0x4DD470`).
+fn inventory(handle: u64) -> usize {
+    call(0x4D_D470, &[handle]) as usize
+}
+
+/// The inventory's items: (set, item pointer, category, item hash, flags).
+fn items(inv: usize) -> Vec<(usize, usize, u32, u32, u8)> {
+    let mut out = Vec::new();
+    for set in 0..8 {
+        // SAFETY: none beyond the readability checks: a probe.
+        unsafe {
+            if !readable(inv + 112 + 8 * set, 8) {
+                continue;
+            }
+            let s = ((inv + 112 + 8 * set) as *const usize).read();
+            if !readable(s, 24) {
+                continue;
+            }
+            let (array, count) = (((s + 8) as *const usize).read(), ((s + 16) as *const u16).read() as usize);
+            if count > 512 || !readable(array, 8 * count) {
+                continue;
+            }
+            for i in 0..count {
+                let item = ((array + 8 * i) as *const usize).read();
+                if !readable(item, 72) {
+                    continue;
+                }
+                let data = ((item + 56) as *const usize).read();
+                let hash = if readable(data, 16) { ((data + 8) as *const u32).read() } else { 0 };
+                out.push((set, item, ((item + 64) as *const u32).read(), hash, ((item + 68) as *const u8).read()));
+            }
+        }
+    }
+    out
+}
+
+/// The reason hash the game's own gives pass.
+const REASON: u32 = 1_136_075_915;
+
+/// Queues "give item" as the game does (`title+0x1BDFA40`); its request id.
+fn give(inv: usize, item: u32) -> u32 {
+    let mut request = [0u64; 8];
+    request[0] = (BASE.load(Ordering::Relaxed) + 0x670_ED20) as u64;
+    request[2] = u64::from(REASON);
+    request[3] = u64::from(item);
+    let (mut id, flags) = (0u32, 0u8);
+    call(0x1BD_FA40, &[inv as u64, (&raw mut id) as u64, request.as_mut_ptr() as u64, (&raw const flags) as u64]);
+    id
+}
+
+/// Equips or unequips an item the inventory holds (`title+0x2ED7000`).
+fn wear(inv: usize, item: usize, on: bool) -> u32 {
+    let mut out = 0u32;
+    call(0x2ED_7000, &[inv as u64, (&raw mut out) as u64, item as u64, u64::from(on), u64::from(REASON)]);
+    out
+}
+
+/// Puts a clothing item on a ped, as the title's mask code does: a 12-byte
+/// description (`title+0x1A67930`), then `title+0x2797AE0`. The result's
+/// first word.
+fn dress(ped_object: usize, item: u32, variant: u32) -> u32 {
+    let mut description = [0u32; 4];
+    call(0x1A6_7930, &[description.as_mut_ptr() as u64, u64::from(item), 0, u64::from(variant)]);
+    if description[0] == 0 {
+        return u32::MAX;
+    }
+    description[2] = description[2] & 0xFF00_FFFF | 0x000F_0000;
+    let (mut out, list) = ([0u32; 4], [0u64; 4]);
+    call(0x279_7AE0, &[out.as_mut_ptr() as u64, ped_object as u64, 1, description.as_ptr() as u64, 0, list.as_ptr() as u64]);
+    out[0]
 }
 
 /// A native called the way a script thread would: `thread` a live script
@@ -441,8 +516,47 @@ fn unhook_store_add() {
     }
 }
 
+/// `bend`: a rotation held on one bone, written every tick.
+static BEND: std::sync::Mutex<Option<Bend>> = std::sync::Mutex::new(None);
+
+struct Bend {
+    ped: u64,
+    bone: usize,
+    model_space: bool,
+    quat: [u32; 4],
+    ticks: u32,
+    overwritten: u32,
+}
+
+/// The ped's pose buffer and bone count (its vtable+A8h, title+0x4E258A0),
+/// looked up each time: the buffer moves.
+fn skeleton(ped: u64) -> Option<(usize, usize)> {
+    let s = call(0x4E2_58A0, &[ped]) as usize;
+    // SAFETY: none (a probe): the layout read from title+0x4FB4F10.
+    unsafe { (s != 0).then(|| (*(s as *const usize), *((s + 0x1D8) as *const u32) as usize)) }
+}
+
+fn bend_tick() {
+    let mut held = BEND.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = held.as_mut() else { return };
+    let Some((buffer, n)) = skeleton(b.ped) else { return };
+    if buffer == 0 || b.bone >= n {
+        return;
+    }
+    let at = (buffer + 48 * b.bone + if b.model_space { 48 * n + 48 } else { 0 }) as *mut [u32; 4];
+    // SAFETY: none (a probe): a bone inside the buffer just looked up.
+    unsafe {
+        b.overwritten += u32::from(b.ticks > 0 && at.read_unaligned() != b.quat);
+        at.write_unaligned(b.quat);
+    }
+    b.ticks += 1;
+}
+
 fn main(m: Mod) {
+    m.on_tick(bend_tick);
     m.on_unload(unhook_store_add);
+    m.on_unload(watch::stop);
+    m.on_unload(|| mirror::unhook(BASE.load(Ordering::Relaxed)));
     let me = m.clone();
     m.on_command("probe", move |line| {
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -456,6 +570,110 @@ fn main(m: Mod) {
                 None => me.reply("base: not a number"),
             },
             _ if base == 0 => me.reply("first: probe base <hex> (larp's log, `mapped at`)"),
+            // bend <ped> <bone> <l|m> | bend off | bend
+            ["bend", ped, bone, space] => {
+                let (Some(ped), Some(bone)) = (num(ped), num(bone)) else { return me.reply("bend <ped> <bone> <l|m>") };
+                let h = std::f32::consts::FRAC_1_SQRT_2.to_bits();
+                *BEND.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Bend { ped, bone: bone as usize, model_space: *space == "m", quat: [h, 0, 0, h], ticks: 0, overwritten: 0 });
+                me.reply(&format!("skeleton {:x?}", skeleton(ped)));
+            }
+            ["bend", rest @ ..] => {
+                let mut held = BEND.lock().unwrap_or_else(|e| e.into_inner());
+                me.reply(&held.as_ref().map_or("not bending".to_owned(), |b| format!("{} ticks, overwritten in between {}", b.ticks, b.overwritten)));
+                if rest.first() == Some(&"off") {
+                    *held = None;
+                }
+            }
+            // watch <w|rw> <addr>... | watch off | watch
+            ["watch", "off"] => {
+                watch::stop();
+                me.reply("watch off");
+            }
+            ["watch", kind, at @ ..] => {
+                let at: Vec<u64> = at.iter().filter_map(|a| num(a)).collect();
+                me.reply(&format!("watching {at:x?} on {} threads", watch::start(&at, *kind == "rw")));
+            }
+            ["watch"] => {
+                for line in watch::report(base) {
+                    me.reply(&line);
+                }
+                me.reply("watch: end");
+            }
+            // mirror <ped> <bones> | mirror off | mirror
+            ["mirror", "off"] => {
+                mirror::unhook(base);
+                me.reply("mirror off");
+            }
+            ["mirror", ped, bones] => {
+                let (Some(ped), Some(bones)) = (num(ped), num(bones)) else { return me.reply("mirror <ped> <bones>") };
+                let source = call(0x4E2_58A0, &[ped]) as usize;
+                mirror::BONES.store(bones as usize, Ordering::Relaxed);
+                mirror::SOURCE.store(source, Ordering::Release);
+                me.reply(&format!("source {source:#x}, hooked {}", mirror::hook(base)));
+            }
+            ["mirror"] => me.reply(&format!(
+                "composed {}, copied {}, last bone count {}",
+                mirror::COMPOSED.load(Ordering::Relaxed),
+                mirror::COPIED.load(Ordering::Relaxed),
+                mirror::SEEN.load(Ordering::Relaxed)
+            )),
+            // bones <min>: pool peds with at least that many bones.
+            ["bones", min] => {
+                let min = num(min).unwrap_or(0) as usize;
+                // SAFETY: none (a probe): the ped pool and each ped's skeleton.
+                unsafe {
+                    let pool = *((base + 0xABB_E7C0 + 24) as *const usize);
+                    let (items, size, cap) = (*(pool as *const usize), *((pool + 8) as *const u32) as usize, *((pool + 12) as *const u32) as usize);
+                    let (flags, mask) = (*((pool + 40) as *const *const u32), *((pool + 48) as *const u32));
+                    for i in 0..cap {
+                        if *flags.add(i) & mask != mask {
+                            continue;
+                        }
+                        let ped = (items + i * size) as u64;
+                        let s = call(0x4E2_58A0, &[ped]) as usize;
+                        if s == 0 {
+                            continue;
+                        }
+                        let n = *((s + 0x1D8) as *const u32) as usize;
+                        if n >= min {
+                            let p = *((ped + 0x70) as *const [f32; 3]);
+                            me.reply(&format!("{ped:#x} skeleton {s:#x} bones {n} at {p:.1?}"));
+                        }
+                    }
+                }
+                me.reply("bones: end");
+            }
+            ["big"] => {
+                for e in mirror::BIG.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                    me.reply(&format!("skeleton {:#x} bones {} composed {}", e.0, e.1, e.2));
+                }
+                me.reply("big: end");
+            }
+            // tree <ped> <file>: per shared bone its parent and model position.
+            ["tree", ped, file] => {
+                let s = num(ped).map_or(0, |p| call(0x4E2_58A0, &[p]) as usize);
+                if s == 0 {
+                    return me.reply("tree: no skeleton");
+                }
+                let mut out = String::new();
+                // SAFETY: none (a probe): the skeleton's own tables.
+                unsafe {
+                    let shared = *((s + 0x1D0) as *const u32) as usize;
+                    let n = *((s + 0x1D8) as *const u32) as usize;
+                    let buffer = *(s as *const usize);
+                    let parents = *((*((s + 0x18) as *const usize) + 0x40) as *const *const i16);
+                    for i in 0..shared {
+                        let q = *((buffer + 48 * (n + 1) + 48 * i) as *const [f32; 4]);
+                        let t = *((buffer + 48 * (n + 1) + 48 * i + 16) as *const [f32; 3]);
+                        out.push_str(&format!("{i} {} {} {} {} {} {} {} {}
+", *parents.add(i), t[0], t[1], t[2], q[0], q[1], q[2], q[3]));
+                    }
+                }
+                me.reply(&format!("tree: {:?}", std::fs::write(std::env::temp_dir().join(file), out).map_err(|e| e.kind())));
+            }
+            // skel <ped>
+            ["skel", ped] => me.reply(&format!("{:x?}", num(ped).and_then(skeleton))),
             ["call", rva, args @ ..] => {
                 let (Some(rva), Some(a)) = (num(rva), args.iter().map(|a| num(a)).collect::<Option<Vec<u64>>>()) else {
                     return me.reply("call <rva> [ints]");
@@ -467,6 +685,42 @@ fn main(m: Mod) {
                 (Some(t), Some(k), Some(i)) => me.reply(&format!("thread {t} type {k} id {i:#x}: {}", pool_remove(t as u32, k as u16, i as u32))),
                 _ => me.reply("pool <thread> <type> <id>"),
             },
+            // pools [id]: the entity pools (title+0xABBE7C0); with an id, that
+            // pool's live items with the byte at +0xFA and the script guid.
+            ["pools", rest @ ..] => {
+                let only = rest.first().and_then(|v| num(v));
+                // SAFETY: none (a probe): the title's own pool tables.
+                unsafe {
+                    for id in 0..32usize {
+                        let pool = *((base + 0xABB_E7C0 + id * 8) as *const usize);
+                        if pool == 0 || only.is_some_and(|o| o as usize != id) {
+                            continue;
+                        }
+                        let items = *(pool as *const usize);
+                        let size = *((pool + 8) as *const u32) as usize;
+                        let cap = *((pool + 12) as *const u32) as usize;
+                        let count = *((pool + 16) as *const u32);
+                        let flags = *((pool + 40) as *const *const u32);
+                        let mask = *((pool + 48) as *const u32);
+                        me.reply(&format!("pool {id}: size {size:#x} cap {cap} count {count}"));
+                        if only.is_none() {
+                            continue;
+                        }
+                        let mut shown = 0;
+                        for i in 0..cap {
+                            if *flags.add(i) & mask != mask || shown == 60 {
+                                continue;
+                            }
+                            shown += 1;
+                            let item = items + i * size;
+                            let kind = if size > 0xFA { *((item + 0xFA) as *const u8) } else { 0 };
+                            let mut guid = [0u64; 2];
+                            call(0x1FB_BAC0, &[item as u64, guid.as_mut_ptr() as u64, 2]);
+                            me.reply(&format!("  {item:#x} kind {kind} g:{:016x},{:016x}", guid[0], guid[1]));
+                        }
+                    }
+                }
+            }
             ["write", at, bytes @ ..] => {
                 let Some(mut a) = num(at).map(|a| a as usize) else { return me.reply("write <addr|+rva> <hex bytes>") };
                 if at.starts_with('+') {
@@ -480,7 +734,11 @@ fn main(m: Mod) {
                     let lock: extern "system" fn(usize) = std::mem::transmute(base + LOCK);
                     let unlock: extern "system" fn(usize) = std::mem::transmute(base + UNLOCK);
                     lock(base + NATIVE_LOCK);
+                    // Code pages are not writable as mapped.
+                    let mut old = 0;
+                    VirtualProtect(a as *mut u8, b.len(), 0x40, &mut old);
                     std::ptr::copy_nonoverlapping(b.as_ptr(), a as *mut u8, b.len());
+                    VirtualProtect(a as *mut u8, b.len(), old, &mut old);
                     unlock(base + NATIVE_LOCK);
                 }
                 me.reply(&format!("wrote {} bytes at {a:#x}", b.len()));
@@ -512,6 +770,51 @@ fn main(m: Mod) {
                 for l in ncall(thread as usize, rva as usize, &slots[..slots.len().min(32)], Some(as_id as u32)) {
                     me.reply(&l);
                 }
+            }
+            // handle <guid low> <guid high>: a ped's script handle.
+            ["handle", lo, hi] => {
+                let (Some(lo), Some(hi)) = (num(lo), num(hi)) else { return me.reply("handle <low> <high>") };
+                let guid = [lo, hi];
+                let object = call(0x526_E340, &[guid.as_ptr() as u64]) as usize;
+                // SAFETY: the object the title just gave.
+                let handle = if readable(object, 160) { unsafe { ((object + 156) as *const u32).read() } } else { 0 };
+                me.reply(&format!("object {object:#x} handle {handle:#x}"));
+            }
+            // items <handle> [all]: the equipped (or all) items.
+            ["items", handle, rest @ ..] => {
+                let Some(handle) = num(handle) else { return me.reply("items <handle> [all]") };
+                let inv = inventory(handle);
+                if inv == 0 {
+                    return me.reply("no inventory");
+                }
+                let all = items(inv);
+                me.reply(&format!("inventory {inv:#x}: {} items", all.len()));
+                for (set, _, category, hash, flags) in all {
+                    if flags & 1 != 0 || !rest.is_empty() {
+                        me.reply(&format!("set {set} cat {category:#010x} item {hash:#010x} flags {flags}"));
+                    }
+                }
+            }
+            // give <handle> <item> | wear <handle> <item> <0|1>
+            ["give", handle, item] => {
+                let (Some(handle), Some(item)) = (num(handle), num(item)) else { return me.reply("give <handle> <item>") };
+                let inv = inventory(handle);
+                if inv == 0 {
+                    return me.reply("no inventory");
+                }
+                me.reply(&format!("give: request {:#x}", give(inv, item as u32)));
+            }
+            ["wear", handle, item, on] => {
+                let (Some(handle), Some(item)) = (num(handle), num(item)) else { return me.reply("wear <handle> <item> <0|1>") };
+                let inv = inventory(handle);
+                let Some(found) = items(inv).into_iter().find(|i| i.3 == item as u32) else { return me.reply("not held") };
+                me.reply(&format!("wear: request {:#x}", wear(inv, found.1, *on == "1")));
+            }
+            // dress <ped object> <item> [variant]
+            ["dress", object, item, rest @ ..] => {
+                let (Some(object), Some(item)) = (num(object), num(item)) else { return me.reply("dress <object> <item> [variant]") };
+                let variant = rest.first().and_then(|v| num(v)).unwrap_or(0);
+                me.reply(&format!("dress: {:#x}", dress(object as usize, item as u32, variant as u32)));
             }
             ["models", rest @ ..] => {
                 let want = rest.first().and_then(|k| num(k));

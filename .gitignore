@@ -4,3 +4,7 @@ imgui.ini
 *.key
 *.cert
 .env*
+
+# Third-party profiler binaries (fetched, not kept here)
+/tools/tracy-*/
+/tools/bin/*.exe

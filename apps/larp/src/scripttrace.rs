@@ -288,8 +288,21 @@ fn watched_call(context: *mut u64, handler: usize, native: u64) {
     // SAFETY: the interpreter's call context: +0 the arguments, +8 the
     // result slots, +10h the argument count.
     let (args, result, count) = unsafe { (context.read() as *const u64, context.add(1).read() as *const u64, (context.add(2) as *const u32).read()) };
-    // SAFETY: `count` arguments at `args`.
-    let values: Vec<String> = (0..count.min(32) as usize).map(|i| format!("{:#x}", unsafe { args.add(i).read() })).collect();
+    // An argument that points at readable memory is shown with the 64 bytes
+    // there, read before the call: script structs are gone soon after.
+    let values: Vec<String> = (0..count.min(32) as usize)
+        .map(|i| {
+            // SAFETY: `count` arguments at `args`.
+            let v = unsafe { args.add(i).read() };
+            if v >= 0x10000 && v % 8 == 0 && crate::mods::readable_pub(v as usize, 64) {
+                // SAFETY: checked readable above.
+                let words: Vec<String> = (0..8).map(|w| format!("{:016x}", unsafe { ((v as usize + 8 * w) as *const u64).read() })).collect();
+                format!("{v:#x}{{{}}}", words.join(" "))
+            } else {
+                format!("{v:#x}")
+            }
+        })
+        .collect();
     // SAFETY: the handler and context the interpreter was about to call.
     let call: extern "system" fn(*mut u64) = unsafe { std::mem::transmute(handler) };
     call(context);
